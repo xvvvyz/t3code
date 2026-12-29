@@ -53,35 +53,46 @@ function remember(key: string, entry: Rendered) {
 // Authored markdown for inline links (`[label](dest)`), kept off the node so ordinary links
 // do not subscribe to the full streaming message text just to serialize clipboard copy.
 const linkSourceByNode = new WeakMap<Element, string>();
-const recordedLinkTrees = new WeakSet<Root>();
+const recordedLinkTrees = new WeakMap<Root, { readonly text: string; readonly revision: number }>();
 
-function recordLinkSource(node: Element, text: string) {
-  if (node.tagName !== "a") return;
+function recordLinkSource(node: Element, text: string): boolean {
+  if (node.tagName !== "a") return false;
   const start = node.position?.start.offset;
   const end = node.position?.end.offset;
-  if (start === undefined || end === undefined) return;
-  const source = text.slice(start, end);
-  if (source.startsWith("[") && source.includes("](")) {
-    linkSourceByNode.set(node, detached(source));
+  let next: string | undefined;
+  if (start !== undefined && end !== undefined) {
+    const source = text.slice(start, end);
+    if (source.startsWith("[") && source.includes("](")) {
+      next = detached(source);
+    }
   }
+  const previous = linkSourceByNode.get(node);
+  if (previous === next) return false;
+  if (next === undefined) linkSourceByNode.delete(node);
+  else linkSourceByNode.set(node, next);
+  return true;
 }
 
 export function authoredMarkdownLinkSource(node: Element | undefined): string {
   return (node && linkSourceByNode.get(node)) ?? "";
 }
 
-export function recordMarkdownLinkSources(tree: Root, text: string) {
-  if (recordedLinkTrees.has(tree)) return;
-  recordedLinkTrees.add(tree);
+export function recordMarkdownLinkSources(tree: Root, text: string): number {
+  const known = recordedLinkTrees.get(tree);
+  if (known?.text === text) return known.revision;
+  let changed = false;
   const visit = (node: Nodes) => {
     if (!("children" in node)) return;
     for (const child of node.children) {
       if (child.type !== "element") continue;
-      recordLinkSource(child, text);
+      if (recordLinkSource(child, text)) changed = true;
       visit(child);
     }
   };
   visit(tree);
+  const revision = (known?.revision ?? 0) + (changed ? 1 : 0);
+  recordedLinkTrees.set(tree, { text, revision });
+  return revision;
 }
 
 /** Passes every URL attribute in `node` through `urlTransform`, as react-markdown did. */
@@ -152,24 +163,35 @@ export function createMarkdownRenderer({
   // streamed update; nodes that keep their identity let React skip everything already on screen.
   let last: { readonly text: string; readonly offset: number; readonly tree: Root } | undefined;
 
-  const parse = (text: string, offset = 0): Rendered => {
+  const parse = (text: string, offset = 0, streaming = false): Rendered => {
     // Read Aloud addresses the entire reply, even when this tree covers just one block.
     const key = keyPrefix + offset + "\u0000" + text;
     const cached = rendered.get(key);
     if (cached !== undefined) {
+      if (
+        !streaming &&
+        last !== undefined &&
+        last.offset === offset &&
+        text.startsWith(last.text)
+      ) {
+        last = undefined;
+      }
       // Refresh its place in the eviction order.
       rendered.delete(key);
       rendered.set(key, cached);
       return cached;
     }
+    if (last !== undefined && last.offset === offset && last.text === text) {
+      return { key, tree: last.tree };
+    }
     const tree = wordsHast(text, markdown);
     if (markdown.speechOffsets) addSpeechOffsets(tree, offset);
     transformMarkdownUrls(tree, urlTransform, text);
-    recordedLinkTrees.add(tree);
+    recordedLinkTrees.set(tree, { text, revision: 0 });
     if (last !== undefined && last.offset === offset && text.startsWith(last.text)) {
       reuseNodes(last.tree, tree);
     }
-    last = { text, offset, tree };
+    last = streaming ? { text, offset, tree } : undefined;
     return { key, tree };
   };
 
@@ -188,6 +210,9 @@ export function createMarkdownRenderer({
       })),
     remember(entry: Rendered) {
       if (!rendered.has(entry.key)) remember(entry.key, entry);
+    },
+    release(entry: Rendered) {
+      if (last?.tree === entry.tree) last = undefined;
     },
   };
 }
